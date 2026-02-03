@@ -1,0 +1,249 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 0b53457a..e99a7c31 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -59,35 +59,37 @@ keywords = ["lerobot", "huggingface", "robotics",  "machine learning", "artifici
+ dependencies = [
+ 
+     # Hugging Face dependencies
+-    "datasets>=4.0.0,<4.2.0",
+-    "diffusers>=0.27.2,<0.36.0",
+-    "huggingface-hub[hf-transfer,cli]>=0.34.2,<0.36.0",
+-    "accelerate>=1.10.0,<2.0.0",
++    "datasets>=4.0.0",           # 原: <4.2.0
++    "diffusers>=0.27.2",         # 原: <0.36.0
++    "huggingface-hub[hf-transfer,cli]>=0.34.2", # 原: <0.36.0
++    "accelerate>=1.10.0",        # 原: <2.0.0
+ 
+     # Core dependencies
+-    "setuptools>=71.0.0,<81.0.0",
+-    "cmake>=3.29.0.1,<4.2.0",
+-    "einops>=0.8.0,<0.9.0",
+-    "opencv-python-headless>=4.9.0,<4.13.0",
+-    "av>=15.0.0,<16.0.0",
+-    "jsonlines>=4.0.0,<5.0.0",
+-    "packaging>=24.2,<26.0",
+-    "pynput>=1.7.7,<1.9.0",
+-    "pyserial>=3.5,<4.0",
+-    "wandb>=0.20.0,<0.22.0", # TODO: Bumb dependency (compatible with protobuf)
+-
+-    "torch>=2.2.1,<2.8.0", # TODO: Bumb dependency
+-    "torchcodec>=0.2.1,<0.6.0; sys_platform != 'win32' and (sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')) and (sys_platform != 'darwin' or platform_machine != 'x86_64')", # TODO: Bumb dependency
+-    "torchvision>=0.21.0,<0.23.0", # TODO: Bumb dependency
+-
+-    "draccus==0.10.0", # TODO: Remove ==
+-    "gymnasium>=1.1.1,<2.0.0",
+-    "rerun-sdk>=0.24.0,<0.27.0",
++    "setuptools>=71.0.0",
++    "cmake>=3.29.0.1",
++    "einops>=0.8.0",
++    "opencv-python-headless>=4.9.0",
++    "av>=15.0.0",
++    "jsonlines>=4.0.0",
++    "packaging>=24.2",
++    "pynput>=1.7.7",
++    "pyserial>=3.5",
++    "wandb>=0.20.0",
++
++    # 关键修改：移除 Torch 上限以支持 5090
++    "torch>=2.2.1", 
++    # 注意：如果安装报错找不到 torchcodec，请将下面这行代码前面加 # 注释掉
++    "torchcodec>=0.2.1; sys_platform != 'win32' and (sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'armv7l')) and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
++    "torchvision>=0.21.0",
++
++    "draccus==0.10.0", 
++    "gymnasium>=1.1.1",          # 原: <2.0.0
++    "rerun-sdk>=0.24.0",
+ 
+     # Support dependencies
+-    "deepdiff>=7.0.1,<9.0.0",
+-    "imageio[ffmpeg]>=2.34.0,<3.0.0",
+-    "termcolor>=2.4.0,<4.0.0",
++    "deepdiff>=7.0.1",
++    "imageio[ffmpeg]>=2.34.0",
++    "termcolor>=2.4.0",
+ ]
+ 
+ # Optional dependencies
+@@ -362,4 +364,4 @@ ignore_errors = false
+ 
+ # [[tool.mypy.overrides]]
+ # module = "lerobot.scripts.*"
+-# ignore_errors = false
++# ignore_errors = false
+\ No newline at end of file
+diff --git a/src/lerobot/policies/pi05/modeling_pi05.py b/src/lerobot/policies/pi05/modeling_pi05.py
+index 93ca5fa8..89ae0435 100644
+--- a/src/lerobot/policies/pi05/modeling_pi05.py
++++ b/src/lerobot/policies/pi05/modeling_pi05.py
+@@ -211,7 +211,11 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
+ def compute_layer_complete(
+     layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond, paligemma, gemma_expert
+ ):
+-    models = [paligemma.language_model, gemma_expert.model]
++    # Handle PEFT-wrapped models: gemma_expert.model returns GemmaForCausalLM, need .model.model for GemmaModel
++    expert_model = gemma_expert.model
++    if hasattr(expert_model, 'model') and hasattr(expert_model.model, 'layers'):
++        expert_model = expert_model.model
++    models = [paligemma.language_model, expert_model]
+     query_states = []
+     key_states = []
+     value_states = []
+@@ -367,6 +371,15 @@ class PaliGemmaWithExpertModel(
+         )
+ 
+         self.paligemma = PaliGemmaForConditionalGeneration(config=vlm_config_hf)
++        
++        # Create attribute aliases for API compatibility between transformers versions
++        # In some versions: paligemma.language_model, paligemma.vision_tower
++        # In other versions: paligemma.model.language_model, paligemma.model.vision_tower
++        if not hasattr(self.paligemma, 'language_model') and hasattr(self.paligemma, 'model'):
++            # Create aliases to maintain API compatibility
++            self.paligemma.language_model = self.paligemma.model.language_model
++            self.paligemma.vision_tower = self.paligemma.model.vision_tower
++        
+         self.gemma_expert = GemmaForCausalLM(config=action_expert_config_hf)
+         self.gemma_expert.model.embed_tokens = None
+ 
+@@ -382,12 +395,10 @@ class PaliGemmaWithExpertModel(
+             raise ValueError(f"Invalid precision: {precision}")
+ 
+         params_to_keep_float32 = [
+-            "vision_tower.vision_model.embeddings.patch_embedding.weight",
+-            "vision_tower.vision_model.embeddings.patch_embedding.bias",
+-            "vision_tower.vision_model.embeddings.position_embedding.weight",
+-            "input_layernorm",
+-            "post_attention_layernorm",
+-            "model.norm",
++            # Keep vision tower (SigLIP) in float32 for LayerNorm compatibility
++            "vision_tower",
++            # Keep multi_modal_projector in float32 for consistency with vision_tower output
++            "multi_modal_projector",
+         ]
+ 
+         for name, param in self.named_parameters():
+@@ -395,9 +406,18 @@ class PaliGemmaWithExpertModel(
+                 param.data = param.data.to(dtype=torch.float32)
+ 
+     def embed_image(self, image: torch.Tensor):
+-        return self.paligemma.model.get_image_features(image)
++        # SigLIP vision tower requires float32 input for layer norm
++        original_dtype = image.dtype
++        if image.dtype == torch.bfloat16:
++            image = image.to(torch.float32)
++        features = self.paligemma.model.get_image_features(image)
++        # Convert back to original dtype for consistency
++        if features.dtype != original_dtype and original_dtype == torch.bfloat16:
++            features = features.to(original_dtype)
++        return features
+ 
+     def embed_language_tokens(self, tokens: torch.Tensor):
++        # language_model is GemmaModel which has embed_tokens directly
+         return self.paligemma.language_model.embed_tokens(tokens)
+ 
+     def forward(
+@@ -436,7 +456,11 @@ class PaliGemmaWithExpertModel(
+             prefix_output = None
+             prefix_past_key_values = None
+         else:
+-            models = [self.paligemma.language_model, self.gemma_expert.model]
++            # Handle PEFT-wrapped models: gemma_expert.model returns GemmaForCausalLM, need .model.model
++            expert_model = self.gemma_expert.model
++            if hasattr(expert_model, 'model') and hasattr(expert_model.model, 'layers'):
++                expert_model = expert_model.model
++            models = [self.paligemma.language_model, expert_model]
+             num_layers = self.paligemma.config.text_config.num_hidden_layers
+ 
+             # Check if gradient checkpointing is enabled for any of the models
+@@ -522,6 +546,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
+         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
+ 
++        # Convert PI05Pytorch-level layers to bfloat16 if model uses bfloat16
++        if config.dtype == "bfloat16":
++            self.action_in_proj = self.action_in_proj.to(torch.bfloat16)
++            self.action_out_proj = self.action_out_proj.to(torch.bfloat16)
++            self.time_mlp_in = self.time_mlp_in.to(torch.bfloat16)
++            self.time_mlp_out = self.time_mlp_out.to(torch.bfloat16)
++
+         # Initialize gradient checkpointing flag
+         self.gradient_checkpointing_enabled = False
+ 
+@@ -530,15 +561,16 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+             torch.set_float32_matmul_precision("high")
+             self.sample_actions = torch.compile(self.sample_actions, mode=config.compile_mode)
+ 
+-        msg = """An incorrect transformer version is used, please create an issue on https://github.com/huggingface/lerobot/issues"""
+-
++        # Note: The siglip check has been disabled for compatibility with newer transformers versions.
++        # Original check required transformers==4.57.1 with custom patches.
++        # If you encounter issues with SigLIP, consider using the recommended transformers version.
+         try:
+             from transformers.models.siglip import check
+-
+-            if not check.check_whether_transformers_replace_is_installed_correctly():
+-                raise ValueError(msg)
++            if hasattr(check, 'check_whether_transformers_replace_is_installed_correctly'):
++                if not check.check_whether_transformers_replace_is_installed_correctly():
++                    logging.warning("SigLIP patch check failed, continuing anyway...")
+         except ImportError:
+-            raise ValueError(msg) from None
++            logging.info("SigLIP check module not found, skipping version check (using newer transformers).")
+ 
+     def gradient_checkpointing_enable(self):
+         """Enable gradient checkpointing for memory optimization."""
+@@ -634,6 +666,13 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+         pad_masks = []
+         att_masks = []
+ 
++        # Ensure inputs match model dtype (bfloat16 if configured)
++        target_dtype = self.action_in_proj.weight.dtype
++        if noisy_actions.dtype != target_dtype:
++            noisy_actions = noisy_actions.to(target_dtype)
++        if timestep.dtype != target_dtype:
++            timestep = timestep.to(target_dtype)
++
+         # Embed timestep using sine-cosine positional encoding
+         time_emb = create_sinusoidal_pos_embedding(
+             timestep,
+@@ -658,7 +697,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+ 
+         time_emb = self._apply_checkpoint(time_mlp_func, time_emb)
+         action_time_emb = action_emb
++        # Ensure adarms_cond dtype matches model dtype (bfloat16)
+         adarms_cond = time_emb
++        if hasattr(self, 'action_in_proj') and self.action_in_proj.weight.dtype == torch.bfloat16:
++            if adarms_cond.dtype != torch.bfloat16:
++                adarms_cond = adarms_cond.to(torch.bfloat16)
+ 
+         embs.append(action_time_emb)
+         bsize, action_time_dim = action_time_emb.shape[:2]
+@@ -724,9 +767,15 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+         suffix_out = suffix_out.to(dtype=torch.float32)
+ 
+         def action_out_proj_func(suffix_out):
++            # Ensure suffix_out matches action_out_proj weight dtype
++            proj_dtype = self.action_out_proj.weight.dtype
++            if suffix_out.dtype != proj_dtype:
++                suffix_out = suffix_out.to(proj_dtype)
+             return self.action_out_proj(suffix_out)
+ 
+         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
++        # Convert output to float32 for loss computation
++        v_t = v_t.to(dtype=torch.float32)
+ 
+         return F.mse_loss(u_t, v_t, reduction="none")
+ 
+@@ -817,7 +866,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
+         suffix_out = outputs_embeds[1]
+         suffix_out = suffix_out[:, -self.config.chunk_size :]
+         suffix_out = suffix_out.to(dtype=torch.float32)
+-        return self.action_out_proj(suffix_out)
++        # Ensure suffix_out matches action_out_proj weight dtype
++        proj_dtype = self.action_out_proj.weight.dtype
++        if suffix_out.dtype != proj_dtype:
++            suffix_out = suffix_out.to(proj_dtype)
++        return self.action_out_proj(suffix_out).to(dtype=torch.float32)
+ 
+ 
+ class PI05Policy(PreTrainedPolicy):
