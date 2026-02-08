@@ -444,15 +444,26 @@ class PaliGemmaWithExpertModel(
             prefix_output = prefix_output.last_hidden_state
             suffix_output = None
         elif inputs_embeds[0] is None:
-            suffix_output = self.gemma_expert.model.forward(
+            # Handle PEFT-wrapped models: gemma_expert.model may return CausalLM, need .model for GemmaModel
+            expert_model = self.gemma_expert.model
+            if hasattr(expert_model, 'model') and hasattr(expert_model.model, 'layers'):
+                expert_model = expert_model.model
+            suffix_output = expert_model.forward(
                 inputs_embeds=inputs_embeds[1],
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 use_cache=use_cache,
+                output_hidden_states=True,
                 adarms_cond=adarms_cond[1] if adarms_cond is not None else None,
             )
-            suffix_output = suffix_output.last_hidden_state
+            # Handle both BaseModelOutputWithPast and CausalLMOutputWithPast
+            if hasattr(suffix_output, 'last_hidden_state'):
+                suffix_output = suffix_output.last_hidden_state
+            elif hasattr(suffix_output, 'hidden_states') and suffix_output.hidden_states:
+                suffix_output = suffix_output.hidden_states[-1]
+            else:
+                raise AttributeError("Cannot extract hidden states from model output")
             prefix_output = None
             prefix_past_key_values = None
         else:
